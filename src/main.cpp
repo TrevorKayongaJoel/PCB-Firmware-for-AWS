@@ -131,15 +131,81 @@ static void closeBucket(uint32_t windNow, uint32_t rainNow) {
   bucketRainBase = rainNow;
 }
 
+// ================== LOOP WATCHDOG & PHASE BREADCRUMB ==================
+// The breadcrumb lives in RTC memory that is NOT cleared by a watchdog, panic
+// or software reset (only by a real power-on), so the next boot can say which
+// phase the station was in when it died. That is what turns the hundreds of
+// unexplained "other watchdog" lines in diag.log into a located fault.
+enum BootPhase : uint8_t {
+  PH_NONE = 0, PH_SETUP, PH_WAKE_SETTLE, PH_RAIL_ON, PH_RAIL_I2C, PH_RAIL_SD,
+  PH_MEASURE, PH_WIFI, PH_UPLOAD, PH_PORTAL, PH_WIFIMANAGER, PH_SLEEP, PH_ALIGN
+};
+static const uint32_t PHASE_MAGIC = 0xA55AC0DEUL;
+RTC_NOINIT_ATTR static uint32_t rtcPhaseMagic;
+RTC_NOINIT_ATTR static uint8_t  rtcPhase;
+
+static inline void setPhase(BootPhase p) {
+  rtcPhase      = (uint8_t)p;
+  rtcPhaseMagic = PHASE_MAGIC;
+}
+
+static const char *phaseName(uint8_t p) {
+  switch (p) {
+    case PH_SETUP:       return "setup";
+    case PH_WAKE_SETTLE: return "wake-settle";
+    case PH_RAIL_ON:     return "rail-on";
+    case PH_RAIL_I2C:    return "rail-i2c";
+    case PH_RAIL_SD:     return "rail-sd";
+    case PH_MEASURE:     return "measure";
+    case PH_WIFI:        return "wifi";
+    case PH_UPLOAD:      return "upload";
+    case PH_PORTAL:      return "portal";
+    case PH_WIFIMANAGER: return "wifimanager";
+    case PH_SLEEP:       return "sleep";
+    case PH_ALIGN:       return "align";
+    default:             return "none";
+  }
+}
+
+static bool loopWdtArmed = false;
+
+// Called once at the very top of setup(). The Arduino core has already started
+// the task WDT (5 s, watching only the idle task), so this re-times it and adds
+// the loop task - setup() runs on that same task, so it is covered too.
+static void armLoopWatchdog() {
+  esp_err_t e = esp_task_wdt_init(LOOP_WDT_TIMEOUT_SEC, true);   // true = panic -> restart
+  if (e == ESP_OK) e = esp_task_wdt_add(NULL);
+  loopWdtArmed = (e == ESP_OK);
+  if (!loopWdtArmed) Serial.printf("[WDT] could not arm loop watchdog (err %d)\n", (int)e);
+}
+
+static inline void feedWatchdog() {
+  if (loopWdtArmed) esp_task_wdt_reset();
+}
+
+// For the one call that blocks without a way to feed: WiFiManager's own portal.
+// It has its own timeout (never 0 - see runWiFiManagerHandoff), and someone is
+// standing at the station while it runs.
+static void pauseLoopWatchdog() {
+  if (loopWdtArmed) esp_task_wdt_delete(NULL);
+}
+static void resumeLoopWatchdog() {
+  if (loopWdtArmed) { esp_task_wdt_add(NULL); esp_task_wdt_reset(); }
+}
+
 // Close every slice whose BUCKET_SEC has run out. Called from every phase that
 // can hold the CPU for an appreciable time - the sleep loop, the portal loop and
 // the queue drain - because a phase that runs long without calling this does not
 // lose pulses, but does push them into the wrong minute.
 //
+// The same property makes it the natural place to feed the loop watchdog: any
+// phase long enough to need feeding already calls this.
+//
 // The boundary advances by exactly BUCKET_SEC rather than to now(), so slice i
 // always covers minute i of the interval and the server can derive its window
 // from the record timestamp alone.
 void maybeCloseBuckets() {
+  feedWatchdog();
   while ((long)(millis() - bucketStartMillis) >= (long)BUCKET_SEC * 1000L) {
     noInterrupts();
     uint32_t w = windPulseCount;
@@ -645,11 +711,17 @@ void logBootDiagnostics() {
   uint32_t freeHeap  = ESP.getFreeHeap();
   uint32_t largest   = ESP.getMaxAllocHeap();
 
-  logInfo("Boot reason: %s (free %u B, largest block %u B)",
-          reason, freeHeap, largest);
+  // Where the previous run was when it stopped. Only meaningful when RTC memory
+  // survived the reset - a power-on or brownout wipes it, hence the magic check.
+  const char *lastPhase = (rtcPhaseMagic == PHASE_MAGIC) ? phaseName(rtcPhase) : "unknown";
+
+  logInfo("Boot reason: %s, last phase %s (free %u B, largest block %u B)",
+          reason, lastPhase, freeHeap, largest);
   appendSD(getTimestamp() + " | BOOT    | reason=" + reason +
-           " | free=" + String(freeHeap) + " | largest=" + String(largest),
+           " | free=" + String(freeHeap) + " | largest=" + String(largest) +
+           " | phase=" + lastPhase,
            SD_DIAG_FILE);
+  setPhase(PH_SETUP);   // read it, now start tracking this run
 
   heapLowWater = freeHeap;   // the trend starts here, not at UINT32_MAX
 }
@@ -850,10 +922,23 @@ static bool detectBME280() {
   return true;
 }
 
+// Power-up is staged so the big loads never land on the 3.3 V supply together:
+// CPU wake current first, then the relay and rail, then the small I2C devices,
+// and the SD card - the largest init current on the rail - last. Anything that
+// fails before the card is up goes to the RAM error buffer and is flushed below.
 void sensorRailUp() {
-  setSensorPower(true);
-  delay(SENSOR_RAIL_SETTLE_MS);
+  if (!relayOn) {
+    // Coming out of light sleep (or a rail-down). Let the wake-up current
+    // settle before adding the relay coil and rail inrush on top of it.
+    setPhase(PH_WAKE_SETTLE);
+    delay(WAKE_SETTLE_MS);
+    setPhase(PH_RAIL_ON);
+    setSensorPower(true);
+    delay(SENSOR_RAIL_SETTLE_MS);
+  }
+  feedWatchdog();
 
+  setPhase(PH_RAIL_I2C);
   // The DS3231 is on this rail too, so re-probe it before anything asks for a
   // timestamp - otherwise rtcOk/rtcTimeValid stay stuck at whatever the last
   // rail-down read concluded.
@@ -867,11 +952,6 @@ void sensorRailUp() {
       logError("RTC silent after power-up.");
     }
   }
-
-  if (!mountSD()) {
-    logFail("SD did not remount after power-up.");
-  }
-  flushBufferedErrors();     // there is somewhere to write again
 
   if (!batterySensor.begin()) logError("INA219 Battery silent after power-up.");
   if (!solarSensor.begin())   logError("INA219 Solar silent after power-up.");
@@ -887,6 +967,14 @@ void sensorRailUp() {
   bool bmeWasOk = bmeOk;
   bmeOk = detectBME280();
   if (bmeOk && !bmeWasOk) logOk("BME280 detected - pressure now being recorded.");
+
+  // SD last: see the note above the function.
+  setPhase(PH_RAIL_SD);
+  if (!mountSD()) {
+    logFail("SD did not remount after power-up.");
+  }
+  flushBufferedErrors();     // there is somewhere to write again
+  feedWatchdog();
 }
 
 void sensorRailDown() {
@@ -1189,7 +1277,13 @@ static void runWiFiManagerHandoff(uint32_t timeoutSec) {
   });
 
   // Same SSID as our own portal, so the phone reconnects to a familiar name.
+  // WiFiManager blocks for up to timeoutSec with no hook to feed from, so the
+  // loop watchdog stands down for exactly this call.
+  setPhase(PH_WIFIMANAGER);
+  pauseLoopWatchdog();
   bool got = wm.startConfigPortal(PORTAL_AP_SSID, NULL);
+  resumeLoopWatchdog();
+  setPhase(PH_PORTAL);
 
   // WiFiManager leaves the credentials in the esp_wifi NVS area. connectWiFi()
   // does not read that area - it reads the "wifi" Preferences namespace - and
@@ -1235,6 +1329,7 @@ void runConfigPortal(PortalMode mode) {
   // going down under the phone that just asked for it.
   bool debug = (mode == PORTAL_DEBUG);
   portalMode = mode;
+  setPhase(PH_PORTAL);
 
   if (debug) {
     logInfo("DEBUG MODE - rail stays up, no config timeout, %d min ceiling.",
@@ -1416,6 +1511,10 @@ void printSensorValues(const DataRecord &rec) {
 // ---------- SETUP ----------
 void setup() {
   Serial.begin(115200);
+  // First thing, so a hang anywhere in init restarts the station instead of
+  // leaving it dead until a site visit. The breadcrumb is NOT touched until
+  // logBootDiagnostics() has read what the last run left there.
+  armLoopWatchdog();
   delay(1000);
   Serial.println();
   Serial.println(C_BOLD "=== ESP32 Weather Station (WIMEA API) ===" C_RESET);
@@ -1604,8 +1703,11 @@ void loop() {
   // ============================================
   // PHASE 1: MEASURE (sensor rail up, radio still down)
   // ============================================
-  sensorRailUp();             // power up, remount SD, re-init the I2C devices
+  feedWatchdog();
+  sensorRailUp();             // power up, re-init the I2C devices, remount SD
+  setPhase(PH_ALIGN);
   alignToSlot();              // finish the approach to hh:mm:00 on the RTC
+  setPhase(PH_MEASURE);
 
   // Close out the interval: snapshot and reset the wind/rain counters, then
   // derive average wind, gust and accumulated rainfall from them.
@@ -1664,8 +1766,11 @@ void loop() {
   // ============================================
   // The queue drain covers the record just written as well as any backlog, so
   // there is no separate "send the current reading" step to duplicate it.
+  feedWatchdog();
+  setPhase(PH_WIFI);
   if (connectWiFi()) {
     maybeResyncRTC();         // opportunistic: first chance, then once a day
+    setPhase(PH_UPLOAD);
     if (!processPendingQueue()) {
       logWarn("Queue not fully drained - the rest waits for next cycle.");
     }
@@ -1726,6 +1831,8 @@ void loop() {
                 sleepLeft);
   Serial.flush();   // the UART has to drain before the clock stops
 
+  setPhase(PH_SLEEP);
+  feedWatchdog();
   while ((long)(millis() - nextCycleMillis) < 0) {
     sleepUntilNextEventOrDeadline();
     maybeCloseBuckets();     // every wake is a chance to close a slice on time
@@ -2231,6 +2338,7 @@ static void closeUploadClient() {
 }
 
 static int httpPost(const String &url, const String &payload) {
+  feedWatchdog();               // each POST, TLS connect included, gets the full window
   if (!openUploadClient()) return -1;
 
   HTTPClient http;

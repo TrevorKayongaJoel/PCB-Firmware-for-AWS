@@ -26,6 +26,7 @@
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 #include <esp_system.h>   // esp_reset_reason()
+#include <esp_task_wdt.h> // loop-task watchdog
 
 // ========== WiFi Credentials (FALLBACK - used only if no saved credentials) ==========
 #define WIFI_SSID_FALLBACK     "AWS_MIFI"
@@ -227,6 +228,23 @@ enum PortalMode { PORTAL_NORMAL, PORTAL_DEBUG };
 // Time for the sensor rail, the SD card and the I2C devices to come up after
 // the relay closes.
 #define SENSOR_RAIL_SETTLE_MS  500
+
+// Pause between waking from light sleep and closing the relay. The CPU, flash
+// and RF calibration all draw their wake-up current at the same instant the
+// relay coil and the whole sensor rail (SD card included) used to switch on.
+// Nearly every "other watchdog" reset in diag.log landed on exactly that
+// moment (~15 s before a slot), so the two loads are now taken one at a time.
+#define WAKE_SETTLE_MS         200
+
+// ========== Loop-task watchdog ==========
+// Without this, a hang anywhere in setup()/loop() is permanent until someone
+// power-cycles the station (2026-12-07 06:30 -> 2026-12-11). It is fed from
+// maybeCloseBuckets(), which every long-running phase already calls, plus
+// before each HTTP POST. The longest legitimate gap between feeds is one POST
+// (connect + response timeout, plus TLS) or one SLEEP_CHUNK_SEC, so this has
+// to sit well above both. On expiry the chip panics and restarts, and the
+// next BOOT line reads "task watchdog" with the phase it died in.
+#define LOOP_WDT_TIMEOUT_SEC   120
 
 // ========== Queue Settings ==========
 #define MAX_RETRIES         5
